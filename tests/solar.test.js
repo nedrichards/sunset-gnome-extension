@@ -5,8 +5,10 @@ import {
     SCHEME_DARK,
     SCHEME_DEFAULT,
     calculateSolarDay,
+    calculateSolarEvent,
     classifySolarState,
     describeLocationAge,
+    nextSolarTransition,
 } from '../lib/solar.js';
 
 const log = globalThis.print ?? console.log;
@@ -160,6 +162,14 @@ function assertSolarStateShape(state, now, message) {
         `${message}: isNight should match the selected scheme`);
     assertFutureDate(state.nextCheck, now, `${message}: nextCheck`);
 
+    if (state.nextTransition === null) {
+        const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+        assert(+state.nextCheck === +midnight, `${message}: recheck at local midnight`);
+    } else {
+        assertFutureDate(state.nextTransition, now, `${message}: nextTransition`);
+        assert(+state.nextCheck === +state.nextTransition, `${message}: check at the transition`);
+    }
+
     if (state.period === 'always-night' || state.period === 'always-day') {
         assert(state.dawn === null, `${message}: polar state should not expose dawn`);
         assert(state.dusk === null, `${message}: polar state should not expose dusk`);
@@ -167,9 +177,13 @@ function assertSolarStateShape(state, now, message) {
         return;
     }
 
-    assertDate(state.dawn, `${message}: dawn`);
-    assertDate(state.dusk, `${message}: dusk`);
-    assertFutureDate(state.nextTransition, now, `${message}: nextTransition`);
+    assert(state.dawn !== null || state.dusk !== null, `${message}: expected a solar event`);
+    for (const event of [state.dawn, state.dusk]) {
+        if (event !== null) {
+            assertDate(event, `${message}: solar event`);
+            assertSameLocalDay(event, now, `${message}: solar event on wrong local date`);
+        }
+    }
 }
 
 function resolveTimeZone(timeZones, aliases) {
@@ -218,6 +232,80 @@ function runLondonSuite() {
     const dstEndNow = new Date(2026, 9, 25, 1, 30, 0);
     const dstEnd = classifySolarState(dstEndNow, london.latitude, london.longitude);
     assertSolarStateShape(dstEnd, dstEndNow, 'London DST end');
+}
+
+function checkOvernightDaylight(date, latitude, longitude) {
+    const {dawn, dusk} = calculateSolarDay(date, latitude, longitude);
+    const tomorrow = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1);
+    const nextDusk = calculateSolarDay(tomorrow, latitude, longitude).dusk;
+    assert(dusk && dawn && dusk < dawn && nextDusk, 'Expected dusk before dawn and dusk tomorrow');
+
+    for (const [now, scheme, transition] of [
+        [new Date(+dusk - 1), SCHEME_DEFAULT, dusk],
+        [dusk, SCHEME_DARK, dawn],
+        [new Date(+dawn - 1), SCHEME_DARK, dawn],
+        [dawn, SCHEME_DEFAULT, nextDusk],
+        [date, SCHEME_DEFAULT, nextDusk],
+        [tomorrow, SCHEME_DEFAULT, nextDusk],
+    ]) {
+        const state = classifySolarState(now, latitude, longitude);
+        assertSolarStateShape(state, now, now.toString());
+        assert(state.scheme === scheme, `${now}: unexpected scheme`);
+        assert(+state.nextTransition === +transition, `${now}: wrong next crossing`);
+        assert(+nextSolarTransition(now, latitude, longitude) === +transition,
+            `${now}: override expiry should match next crossing`);
+    }
+}
+
+function runReykjavikSuite() {
+    const latitude = 64.1466;
+    const longitude = -21.9426;
+    checkOvernightDaylight(new Date(2026, 4, 15, 12), latitude, longitude);
+
+    const single = new Date(2026, 4, 13, 12);
+    const day = calculateSolarDay(single, latitude, longitude);
+    assert(day.dawn && day.dusk === null, 'Dusk has moved past midnight');
+    assert(calculateSolarEvent(single, latitude, longitude, 'dusk').kind === 'never-sets',
+        'No civil dusk on this local date');
+    const before = classifySolarState(new Date(2026, 4, 13), latitude, longitude);
+    assert(before.isNight && +before.nextTransition === +day.dawn, 'Still dark before the lone dawn');
+    const after = classifySolarState(day.dawn, latitude, longitude);
+    const tomorrow = calculateSolarDay(new Date(2026, 4, 14), latitude, longitude);
+    assert(!after.isNight && +after.nextTransition === +tomorrow.dusk,
+        'Lone dawn should schedule dusk on the following date');
+
+    for (const dayNumber of [19, 20]) {
+        const now = new Date(2026, 4, dayNumber, 12);
+        const state = classifySolarState(now, latitude, longitude);
+        assertSolarStateShape(state, now, 'Entering continuous daylight');
+        assert(!state.isNight && state.nextTransition === null, 'No imminent dusk');
+        const expiry = nextSolarTransition(now, latitude, longitude);
+        assert(expiry && expiry.getMonth() === 6, 'Override should last until July');
+        assert(!classifySolarState(new Date(+expiry - 1), latitude, longitude).isNight &&
+            classifySolarState(expiry, latitude, longitude).isNight, 'Expire exactly at dusk');
+    }
+}
+
+function runDateLineSuite() {
+    for (const longitude of [-180, 180]) {
+        const now = new Date(2026, 11, 31, 23);
+        const state = classifySolarState(now, 0, longitude);
+        assert(!state.isNight, 'Daylight at the date line late in the UTC day');
+        assertSameLocalDay(state.nextTransition, new Date(2027, 0, 1), 'Dusk in the new year');
+        assert(classifySolarState(state.nextTransition, 0, longitude).isNight, 'Dusk must start night');
+    }
+}
+
+function runRepeatedDawnSuite() {
+    // Synthetic coordinates with the London clock put two dawns on the
+    // 25-hour local date. The second must not be skipped after dusk.
+    const midnight = new Date(2026, 9, 25);
+    const firstDawn = classifySolarState(midnight, 0, 87).nextTransition;
+    const dusk = classifySolarState(firstDawn, 0, 87).nextTransition;
+    const secondDawn = classifySolarState(dusk, 0, 87).nextTransition;
+    assertSameLocalDay(secondDawn, midnight, 'Second dawn on the clock change date');
+    assert(firstDawn < dusk && dusk < secondDawn, 'Repeated dawn in chronological order');
+    assert(!classifySolarState(secondDawn, 0, 87).isNight, 'Second dawn restores light');
 }
 
 function runAntarcticaSuite() {
@@ -381,6 +469,11 @@ function runNorthernPolarSuite() {
     assert(highNorthWinter.scheme === SCHEME_DARK, '80N midwinter should request dark mode');
     assert(highNorthWinter.period === 'always-night', '80N midwinter should report always-night');
     assertSolarStateShape(highNorthWinter, highNorthWinterNow, '80N midwinter');
+    const dawn = nextSolarTransition(highNorthWinterNow, 80, 0);
+    assertFutureDate(dawn, highNorthWinterNow, 'Next polar dawn');
+    assert(!classifySolarState(dawn, 80, 0).isNight, 'Polar night override expires at dawn');
+    assert(nextSolarTransition(highNorthWinterNow, 90, 0, 180) === null,
+        'An unreachable threshold should end the bounded search without an expiry');
 }
 
 function runLocationAgeSuite() {
@@ -405,8 +498,14 @@ function runKeyLatitudeStressSuite() {
 }
 
 function runWorkerSuite() {
-    if (process.env.SOLAR_TEST_SUITE === 'london')
+    if (process.env.SOLAR_TEST_SUITE === 'london') {
         runLondonSuite();
+        checkOvernightDaylight(new Date(2026, 5, 21, 12), 60.155, -1.145);
+        runRepeatedDawnSuite();
+    } else if (process.env.SOLAR_TEST_SUITE === 'reykjavik')
+        runReykjavikSuite();
+    else if (process.env.SOLAR_TEST_SUITE === 'date-line')
+        runDateLineSuite();
     else if (process.env.SOLAR_TEST_SUITE === 'antarctica')
         runAntarcticaSuite();
     else if (process.env.SOLAR_TEST_SUITE === 'antarctic-station')
@@ -474,6 +573,8 @@ if (process.env.SOLAR_TEST_WORKER === '1') {
     runWorkerSuite();
 } else {
     runWorker('Europe/London', 'london');
+    runWorker('Atlantic/Reykjavik', 'reykjavik');
+    runWorker('UTC', 'date-line');
     runTransitionBoundarySuite();
     runPolarTransitionScanSuite();
     runWorker('Antarctica/McMurdo', 'antarctica');
