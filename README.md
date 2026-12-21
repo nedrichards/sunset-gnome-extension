@@ -14,7 +14,7 @@ At civil dawn it sets:
 org.gnome.desktop.interface color-scheme = 'default'
 ```
 
-The extension asks GeoClue for one coarse location fix when it starts, then stops the GeoClue client. If GeoClue is unavailable, denied, or slow, it falls back to GNOME Night Light's cached coordinates. If neither source has usable coordinates, the extension leaves the current appearance unchanged.
+Sunset Appearance uses a city-level location from the desktop location portal or GNOME Night Light’s saved coordinates. It keeps the last usable location locally. With no location, it leaves your appearance alone.
 
 Manual changes are respected. If the appearance setting is changed away from the value the extension last applied, the extension waits until the next scheduled dawn or dusk transition before changing it again. Preferences also offers an explicit temporary light or dark choice, which is cleared at that next transition.
 
@@ -44,7 +44,7 @@ org.gnome.desktop.interface color-scheme
 
 That means it uses the same platform preference exposed by GNOME Settings. Applications that follow GNOME's colour-scheme setting respond normally, and applications that ignore it are left alone. This keeps the extension predictable and avoids maintaining a separate theme system.
 
-When the extension changes that preference, it starts GNOME Shell's own screen transition first—the same one used by the Dark Style Quick Settings toggle—so the Shell changes smoothly rather than abruptly. GNOME Shell 51 moved the transition from the layout manager to `Main`; the extension supports both locations to retain the animation on Shell 45 through 51.
+The extension uses the same animation as GNOME Shell’s Dark Style toggle when available. If the animation is unavailable, the preference still changes.
 
 ### Switch at Civil Dusk and Civil Dawn
 
@@ -55,33 +55,25 @@ The appearance changes are based on civil twilight rather than clock time, sunri
 
 This makes the switch follow the user's actual place and season. A fixed time would be wrong for much of the year, especially at higher latitudes. Sunset alone is usually too early, because there can still be plenty of useful daylight. Nautical or astronomical twilight are usually too late for an interface preference, because they describe much darker conditions than the point where a desktop starts to feel like it belongs in evening mode.
 
-### Ask for Location Briefly, Then Stop
+### Location and battery use
 
-The extension asks GeoClue for one coarse location fix when it starts, then stops the GeoClue client. It does not keep a continuous location subscription running in the background.
+With automatic switching and system Location Services enabled, the extension asks the desktop location portal for a city-level fix at most once a day. The request ends after one result or ten seconds. The extension closes its own connection and keeps no tracking session open.
 
-That choice is enough for this feature because civil dawn and dusk do not need second-by-second location tracking. A coarse fix gives a useful local solar schedule, while avoiding unnecessary long-running location activity.
+Night Light’s saved coordinates can provide an immediate schedule, even with Location Services switched off. Night Light supplies no fix time, so Status shows an unknown age for these coordinates and for older caches. Reading a saved value never makes it newer.
 
-### Reuse Night Light Coordinates as a Fallback
+Switching automation off leaves your current appearance in place, clears temporary choices and stops location requests, timers and resume monitoring. The local cache remains available for the next time you turn it on.
 
-If GeoClue is unavailable, denied, or slow, the extension tries GNOME Night Light's cached coordinates. Night Light already needs similar location information to make a time-of-day display decision, so reusing its cached value makes the extension more resilient without asking the user to enter a city or latitude and longitude manually.
+### Manual changes
 
-If neither GeoClue nor Night Light can provide usable coordinates, the extension leaves the current appearance unchanged. Guessing a location would make the feature feel unreliable, so the safer behaviour is to do nothing until a real location is available.
+A change in Quick Settings or a temporary choice in Preferences lasts until the next civil dawn or dusk. Choose Scheduled to resume the schedule early. The extension checks the deadline after sleep and unlock. In polar conditions it rechecks at midnight while keeping the override until a real crossing.
 
-### Respect Manual Changes
+### Status
 
-If the user changes GNOME's appearance manually after the extension has applied a value, the extension treats that as intentional. It waits until the next scheduled dawn or dusk transition before changing the setting again.
+The Status page shows the current appearance, solar period, next switch, temporary choice and cached coordinates. The page updates while visible.
 
-This avoids a tug of war between the extension and the user. The extension handles the routine daily transition, but the user's explicit choice wins for the current period.
+### Disabling the extension
 
-### Show the Current Schedule
-
-The read-only Status page shows the current appearance and solar period, the next switch, any temporary override, and the cached location with its age. It uses the same local solar calculation as the scheduler, so it is useful for confirming what the extension will do without adding another background service.
-
-### Restore Carefully on Disable
-
-When the extension is disabled, it restores the appearance that was active when the extension was enabled, but only if the current setting still matches the value the extension last applied. If the user has changed the setting manually, the extension leaves it alone.
-
-That keeps disabling the extension reversible without overwriting a later user choice.
+Locking and unlocking the screen leaves the appearance in place unless a switch is due. When you explicitly disable the extension it restores the previous appearance only if it still owns the current choice. A manual choice takes precedence.
 
 ## Development
 
@@ -97,9 +89,15 @@ Run the automated tests:
 npm test
 ```
 
-The test suite keeps London as an explicit reference case, then stress-tests the solar scheduling code across every IANA timezone exposed by the local Node/tzdata build. It also includes real-world Antarctic and Arctic locations, date-line longitudes, polar and tropical latitudes, DST boundaries, awkward offset zones such as Lord Howe, Chatham, Marquesas, Newfoundland, Casablanca, Gaza, Tehran, Santiago, and Apia, and policy tests for manual override and disable-restore behaviour.
+The test suite keeps London as an explicit reference case, then stress-tests the solar scheduling code across every IANA timezone exposed by the local Node/tzdata build. It also includes real-world Antarctic and Arctic locations, date-line longitudes, polar and tropical latitudes, DST boundaries, awkward offset zones such as Lord Howe, Chatham, Marquesas, Newfoundland, Casablanca, Gaza, Tehran, Santiago, and Apia, and regression cases for civil dusk after midnight in Lerwick and Reykjavík.
 
-Run the complete review check, including ESLint, tests, strict schema compilation, packaging, archive inspection, and shexli static analysis (Python 3.14):
+Run the controller and portal tests with GJS and the GNOME desktop schemas installed. These tests use in-memory settings, a simulated clock and a fake location service.
+
+```sh
+npm run test:gjs
+```
+
+The complete review check includes both suites, ESLint, strict schema compilation, packaging, archive inspection and shexli static analysis (Python 3.14).
 
 ```sh
 npm ci
