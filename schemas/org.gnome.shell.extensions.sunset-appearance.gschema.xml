@@ -38,7 +38,18 @@
     <key name="cached-location-timestamp" type="x">
       <default>0</default>
       <summary>Cached location timestamp</summary>
-      <description>Unix timestamp in seconds for the cached location.</description>
+      <description>Unix time of the location fix in seconds, or zero when unknown.</description>
+    </key>
+
+    <key name="cached-location-source" type="s">
+      <default>''</default>
+      <summary>Source of the cached location</summary>
+      <description>Location portal or Night Light. Older caches have no recorded source.</description>
+    </key>
+
+    <key name="last-location-request" type="x">
+      <default>0</default>
+      <summary>Unix time of the last location request in seconds</summary>
     </key>
 
     <key name="transition-mode" enum="org.gnome.shell.extensions.sunset-appearance.TransitionMode">

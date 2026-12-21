@@ -2,7 +2,7 @@
   "type": "module",
   "scripts": {
     "lint": "eslint .",
-    "test": "TZ=Europe/London node tests/solar.test.js && node tests/appearance-policy.test.js && node tests/screen-transition.test.js",
+    "test": "TZ=Europe/London node tests/solar.test.js && node tests/location.test.js && node tests/appearance-policy.test.js && node tests/screen-transition.test.js",
     "package": "scripts/package.sh",
     "check:shexli": "python3 scripts/check-shexli.py",
     "test:shexli": "python3 -m unittest discover -s tests -p test_shexli.py",
