@@ -32,7 +32,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-shexli.txt
       - name: Install system tools
-        run: sudo apt-get update && sudo apt-get install --yes libglib2.0-bin zip unzip gjs
+        run: sudo apt-get update && sudo apt-get install --yes libglib2.0-bin zip unzip gjs gsettings-desktop-schemas
       - name: Install JavaScript dependencies
         run: npm ci
       - name: Load pure extension modules with native GJS
@@ -101,7 +101,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-shexli.txt
       - name: Install system tools
-        run: sudo apt-get update && sudo apt-get install --yes libglib2.0-bin zip unzip gjs
+        run: sudo apt-get update && sudo apt-get install --yes libglib2.0-bin zip unzip gjs gsettings-desktop-schemas
       - name: Install JavaScript dependencies
         run: npm ci
       - name: Load pure extension modules with native GJS

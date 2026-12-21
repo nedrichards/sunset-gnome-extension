@@ -3,10 +3,11 @@
   "scripts": {
     "lint": "eslint .",
     "test": "TZ=Europe/London node tests/solar.test.js && node tests/location.test.js && node tests/appearance-policy.test.js && node tests/screen-transition.test.js",
+    "test:gjs": "glib-compile-schemas --strict schemas && GSETTINGS_BACKEND=memory GSETTINGS_SCHEMA_DIR=\"$PWD/schemas\" TZ=Europe/London gjs -m tests/controller.test.js && gjs -m tests/location-provider.test.js",
     "package": "scripts/package.sh",
     "check:shexli": "python3 scripts/check-shexli.py",
     "test:shexli": "python3 -m unittest discover -s tests -p test_shexli.py",
-    "check": "npm run lint && npm test && glib-compile-schemas --strict schemas && npm run package && bash scripts/assert-package.sh && npm run test:shexli && npm run check:shexli"
+    "check": "npm run lint && npm test && npm run test:gjs && npm run package && bash scripts/assert-package.sh && npm run test:shexli && npm run check:shexli"
   },
   "private": true,
   "devDependencies": {
