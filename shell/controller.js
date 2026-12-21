@@ -1,428 +1,247 @@
 import Gio from 'gi://Gio';
 
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-
 import {
-    SCHEME_DARK,
-    SCHEME_DEFAULT,
-    classifySolarState,
-    describeLocationAge,
-    isValidCoordinate,
+    SCHEME_DARK, SCHEME_DEFAULT, classifySolarState, nextSolarTransition,
 } from '../lib/solar.js';
 import {
-    didUserOverrideScheme,
-    schemeForTemporaryOverride,
-    shouldApplyScheme,
-    shouldRestoreOnDisable,
+    nightLightLocation, readLocation, saveLocation, secondsUntilRefresh, REFRESH_SECONDS,
+} from '../lib/location.js';
+import {
+    schemeForTemporaryOverride, shouldRestoreOnDisable,
 } from '../lib/appearance-policy.js';
-import {runScreenTransition} from '../lib/screen-transition.js';
-import {GeoclueLocationProvider} from './location-provider.js';
+import {LocationProvider} from './location-provider.js';
 import {addTimeoutSeconds, removeSource} from './timers.js';
 
-const INTERFACE_SCHEMA = 'org.gnome.desktop.interface';
-const COLOR_SCHEMA = 'org.gnome.settings-daemon.plugins.color';
-const COLOR_SCHEME_KEY = 'color-scheme';
-const NIGHT_LIGHT_COORDINATES_KEY = 'night-light-last-coordinates';
+const SCHEME = 'color-scheme';
+const NIGHT_LIGHT = 'night-light-last-coordinates';
 
-const LOGIND_BUS = 'org.freedesktop.login1';
-const LOGIND_PATH = '/org/freedesktop/login1';
-const LOGIND_MANAGER_IFACE = 'org.freedesktop.login1.Manager';
-
-const DAILY_RESYNC_SECONDS = 24 * 60 * 60;
-
-function unpackVariant(variant) {
-    if (!variant)
-        return null;
-
-    return variant.deep_unpack();
-}
-
-function nowUnixSeconds() {
-    return Math.floor(Date.now() / 1000);
-}
-
-function createProxyForBus(busType, name, objectPath, interfaceName, cancellable) {
-    return new Promise((resolve, reject) => {
-        Gio.DBusProxy.new_for_bus(
-            busType,
-            Gio.DBusProxyFlags.NONE,
-            null,
-            name,
-            objectPath,
-            interfaceName,
-            cancellable,
-            (_source, result) => {
-                try {
-                    resolve(Gio.DBusProxy.new_for_bus_finish(result));
-                } catch (error) {
-                    reject(error);
-                }
-            });
-    });
+function optionalSettings(schemaId, key) {
+    const schema = Gio.SettingsSchemaSource.get_default().lookup(schemaId, true);
+    return schema?.has_key(key) ? new Gio.Settings({settings_schema: schema}) : null;
 }
 
 export class SunsetAppearanceController {
-    constructor(settings, extensionUuid) {
+    constructor(settings, {
+        loginManager, animate, baseline, lastApplied,
+        desktop = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'}),
+        nightLight = optionalSettings('org.gnome.settings-daemon.plugins.color', NIGHT_LIGHT),
+        privacy = optionalSettings('org.gnome.system.location', 'enabled'),
+        provider = () => new LocationProvider(message => this._debug(message)),
+        now = () => new Date(),
+        schedule = addTimeoutSeconds, remove = removeSource,
+    }) {
         this._settings = settings;
-        this._interfaceSettings = new Gio.Settings({schema_id: INTERFACE_SCHEMA});
-
-        this._baselineScheme = this._interfaceSettings.get_string(COLOR_SCHEME_KEY);
-        this._lastAppliedScheme = null;
-        this._manualOverride = false;
-        this._temporaryOverride = this._settings.get_string('temporary-override');
-        this._transitionTimeoutId = 0;
-        this._dailyResyncTimeoutId = 0;
-        this._settingsSignalIds = [];
-        this._interfaceSignalId = 0;
-        this._loginProxy = null;
-        this._loginSignalId = 0;
-        this._loginRequest = null;
-        this._loginCancellable = null;
-        this._location = this._loadCachedLocation();
-        this._activeLocationRequest = null;
-        this._locationProvider = new GeoclueLocationProvider(extensionUuid,
-            message => this._debug(message));
-
-        this._connectSettings();
-        this._connectLogind();
-
-        if (this._location)
-            this._recomputeAndSchedule('cached-location', {forceTransition: false});
-        else
-            this._debug('No cached coordinates available yet');
-
-        this._refreshLocation('enable');
-        this._scheduleDailyResync();
+        this._desktop = desktop;
+        this._nightLight = nightLight;
+        this._privacy = privacy;
+        this._loginManager = loginManager;
+        this._createProvider = provider;
+        this._animate = animate;
+        this._now = now;
+        this._schedule = schedule;
+        this._remove = remove;
+        this._baseline = baseline ?? desktop.get_string(SCHEME);
+        this._lastApplied = lastApplied ?? null;
+        this._transitionId = 0;
+        this._refreshId = 0;
+        this._signals = [];
+        this._override = settings.get_string('temporary-override');
+        this._autoId = settings.connect('changed::automatic-switching', () => this._syncAutomation());
+        this._syncAutomation();
     }
 
-    destroy() {
-        this._transitionTimeoutId = removeSource(this._transitionTimeoutId);
-        this._dailyResyncTimeoutId = removeSource(this._dailyResyncTimeoutId);
+    destroy({temporary = false} = {}) {
+        this._settings.disconnect(this._autoId);
+        this._stop();
+        if (!temporary && shouldRestoreOnDisable({
+            manualOverride: this._override !== 'none',
+            lastAppliedScheme: this._lastApplied,
+            baselineScheme: this._baseline,
+            currentScheme: this._desktop.get_string(SCHEME),
+        }))
+            this._writeScheme(this._baseline);
 
-        this._activeLocationRequest = null;
-        this._locationProvider.destroy();
-
-        this._loginRequest = null;
-        this._loginCancellable?.cancel();
-        this._loginCancellable = null;
-
-        for (const signalId of this._settingsSignalIds)
-            this._settings.disconnect(signalId);
-        this._settingsSignalIds = [];
-
-        this._interfaceSettings.disconnect(this._interfaceSignalId);
-        this._interfaceSignalId = 0;
-
-        if (this._loginSignalId) {
-            this._loginProxy.disconnect(this._loginSignalId);
-            this._loginSignalId = 0;
-        }
-        this._loginProxy = null;
-
-        const currentScheme = this._interfaceSettings.get_string(COLOR_SCHEME_KEY);
-        if (shouldRestoreOnDisable({
-            manualOverride: this._manualOverride,
-            lastAppliedScheme: this._lastAppliedScheme,
-            baselineScheme: this._baselineScheme,
-            currentScheme,
-        })) {
-            this._setColorScheme(this._baselineScheme, 'disable-restore');
-        }
-
-        this._locationProvider = null;
-        this._settings = null;
-        this._interfaceSettings = null;
-        this._location = null;
+        return {baseline: this._baseline, lastApplied: this._lastApplied};
     }
 
-    _connectSettings() {
-        this._settingsSignalIds.push(this._settings.connect('changed::automatic-switching', () => {
-            this._debug('Automatic switching setting changed');
-            this._recomputeAndSchedule('settings-change', {forceTransition: false});
-        }));
-
-        this._settingsSignalIds.push(this._settings.connect('changed::debug-logging', () => {
-            this._debug('Debug logging setting changed');
-        }));
-
-        this._settingsSignalIds.push(this._settings.connect('changed::transition-mode', () => {
-            this._debug('Transition mode setting changed');
-            this._recomputeAndSchedule('settings-change', {forceTransition: false});
-        }));
-
-        this._settingsSignalIds.push(this._settings.connect('changed::temporary-override', () => {
-            this._temporaryOverride = this._settings.get_string('temporary-override');
-            this._debug(`Temporary override changed to ${this._temporaryOverride}`);
-
-            if (this._temporaryOverride === 'none') {
-                this._manualOverride = false;
-                this._recomputeAndSchedule('temporary-override-cleared', {forceTransition: true});
-            } else {
-                this._applyTemporaryOverride();
-                this._recomputeAndSchedule('temporary-override', {forceTransition: false});
-            }
-        }));
-
-        this._interfaceSignalId = this._interfaceSettings.connect(`changed::${COLOR_SCHEME_KEY}`, () => {
-            if (!this._lastAppliedScheme)
-                return;
-
-            const currentScheme = this._interfaceSettings.get_string(COLOR_SCHEME_KEY);
-            if (didUserOverrideScheme(currentScheme, this._lastAppliedScheme)) {
-                this._manualOverride = true;
-                this._debug(`Manual color-scheme override detected: ${currentScheme}`);
-            }
-        });
+    _listen(object, signal, callback) {
+        if (object)
+            this._signals.push([object, object.connect(signal, callback)]);
     }
 
-    async _connectLogind() {
-        const request = Symbol('logind');
-        const cancellable = new Gio.Cancellable();
-        this._loginRequest = request;
-        this._loginCancellable = cancellable;
+    _stop() {
+        this._transitionId = this._remove(this._transitionId);
+        this._refreshId = this._remove(this._refreshId);
+        for (const [object, id] of this._signals)
+            object.disconnect(id);
+        this._signals = [];
+        this._cancelLocation();
+    }
 
-        let proxy;
-        try {
-            proxy = await createProxyForBus(
-                Gio.BusType.SYSTEM,
-                LOGIND_BUS,
-                LOGIND_PATH,
-                LOGIND_MANAGER_IFACE,
-                cancellable);
-        } catch (error) {
-            if (this._loginRequest === request) {
-                this._loginRequest = null;
-                this._loginCancellable = null;
-                this._debug(`logind sleep signal unavailable: ${error.message}`);
-            }
+    _syncAutomation() {
+        this._stop();
+        if (!this._settings.get_boolean('automatic-switching')) {
+            this._setOverride('none', 0);
+            this._lastApplied = null;
+            this._baseline = null;
             return;
         }
 
-        if (this._loginRequest !== request)
-            return;
+        this._baseline ??= this._desktop.get_string(SCHEME);
+        this._location = readLocation(this._settings);
+        this._override = this._settings.get_string('temporary-override');
+        this._until = Number(this._settings.get_int64('override-until'));
+        this._listen(this._settings, 'changed::temporary-override', () => {
+            const choice = this._settings.get_string('temporary-override');
+            if (choice !== this._override)
+                this._chooseOverride(choice);
+        });
+        this._listen(this._desktop, 'changed::color-scheme', () => {
+            const scheme = this._desktop.get_string(SCHEME);
+            if (this._writing || scheme === this._observed)
+                return;
 
-        this._loginRequest = null;
-        this._loginCancellable = null;
-        this._loginProxy = proxy;
-        this._loginSignalId = proxy.connect('g-signal',
-            (_proxy, _senderName, signalName, parameters) => {
-                if (signalName !== 'PrepareForSleep')
-                    return;
-
-                const [goingToSleep] = parameters.deep_unpack();
-                if (!goingToSleep)
-                    this._onResume();
-            });
+            this._observed = scheme;
+            this._lastApplied = null;
+            if (this._location)
+                this._chooseOverride(scheme === SCHEME_DARK ? 'dark' : 'light');
+            else
+                this._baseline = scheme;
+        });
+        this._observed = this._desktop.get_string(SCHEME);
+        this._listen(this._loginManager(), 'prepare-for-sleep', (_manager, asleep) => {
+            if (!asleep)
+                this._resync();
+        });
+        this._listen(this._nightLight, `changed::${NIGHT_LIGHT}`, () => {
+            if (this._useNightLight(true))
+                this._recompute();
+        });
+        this._listen(this._privacy, 'changed::enabled', () => {
+            this._cancelLocation();
+            this._resync();
+        });
+        this._resync();
     }
 
-    _onResume() {
-        this._debug('Resume detected; refreshing appearance state');
-        this._refreshLocation('resume');
-        this._recomputeAndSchedule('resume', {forceTransition: false});
+    _seconds() {
+        return Math.floor(this._now().getTime() / 1000);
     }
 
-    _scheduleDailyResync() {
-        this._dailyResyncTimeoutId = removeSource(this._dailyResyncTimeoutId);
-        this._dailyResyncTimeoutId = addTimeoutSeconds('daily resync', DAILY_RESYNC_SECONDS, () => {
-            this._dailyResyncTimeoutId = 0;
-            this._refreshLocation('daily-resync');
-            this._recomputeAndSchedule('daily-resync', {forceTransition: false});
-            this._scheduleDailyResync();
+    _resync() {
+        this._refreshId = this._remove(this._refreshId);
+        const now = this._seconds();
+        const lastAttempt = Number(this._settings.get_int64('last-location-request'));
+        const wait = secondsUntilRefresh(lastAttempt, now);
+        const allowed = !this._privacy || this._privacy.get_boolean('enabled');
+        this._useNightLight(false);
+        this._recompute();
+
+        if (allowed && !wait && !this._provider) {
+            this._settings.set_int64('last-location-request', now);
+            this._refreshLocation();
+        }
+        this._refreshId = this._schedule('daily resync', allowed && wait ? wait : REFRESH_SECONDS, () => {
+            this._refreshId = 0;
+            this._resync();
         });
     }
 
-    _loadCachedLocation() {
-        const latitude = this._settings.get_double('cached-latitude');
-        const longitude = this._settings.get_double('cached-longitude');
-        const timestamp = Number(this._settings.get_int64('cached-location-timestamp'));
+    _useNightLight(changed) {
+        const coordinates = this._nightLight?.get_value(NIGHT_LIGHT).deep_unpack();
+        const fallback = nightLightLocation(coordinates, this._location, this._seconds(), changed);
+        if (!fallback)
+            return false;
 
-        if (!timestamp || !isValidCoordinate(latitude, longitude))
-            return null;
-
-        return {
-            latitude,
-            longitude,
-            timestamp,
-            source: 'extension-cache',
-        };
+        this._location = fallback;
+        saveLocation(this._settings, fallback);
+        return true;
     }
 
-    _loadNightLightLocation() {
-        let colorSettings;
-        try {
-            colorSettings = new Gio.Settings({schema_id: COLOR_SCHEMA});
-        } catch (error) {
-            this._debug(`Night Light settings unavailable: ${error.message}`);
-            return null;
-        }
-
-        let value;
-        try {
-            value = colorSettings.get_value(NIGHT_LIGHT_COORDINATES_KEY);
-        } catch (error) {
-            this._debug(`Night Light coordinates unavailable: ${error.message}`);
-            return null;
-        }
-
-        const coordinates = unpackVariant(value);
-        if (!Array.isArray(coordinates) || coordinates.length < 2)
-            return null;
-
-        const [latitude, longitude] = coordinates;
-        if (!isValidCoordinate(latitude, longitude))
-            return null;
-
-        if (latitude === 0 && longitude === 0)
-            return null;
-
-        return {
-            latitude,
-            longitude,
-            timestamp: nowUnixSeconds(),
-            source: 'night-light-cache',
-        };
+    _cancelLocation() {
+        const provider = this._provider;
+        this._provider = null;
+        provider?.destroy();
     }
 
-    async _refreshLocation(reason) {
-        const request = this._locationProvider.request();
-        this._activeLocationRequest = request;
-
+    async _refreshLocation() {
+        const provider = this._createProvider();
+        this._provider = provider;
         try {
-            const location = await request;
-            if (this._activeLocationRequest !== request)
+            const location = await provider.request();
+            if (this._provider !== provider)
                 return;
 
-            this._setLocation(location);
-            this._recomputeAndSchedule(`location-refresh:${reason}`, {forceTransition: false});
+            this._location = location;
+            saveLocation(this._settings, location);
+            this._recompute();
         } catch (error) {
-            if (this._activeLocationRequest !== request)
-                return;
+            if (this._provider === provider)
+                this._debug(`Location unavailable: ${error.message}`);
+        } finally {
+            if (this._provider === provider)
+                this._cancelLocation();
+        }
+    }
 
-            this._debug(`GeoClue location unavailable: ${error.message}`);
-            const fallback = this._loadNightLightLocation();
-            if (fallback) {
-                this._setLocation(fallback);
-                this._recomputeAndSchedule(`night-light-fallback:${reason}`, {forceTransition: false});
-            } else if (!this._location) {
-                this._transitionTimeoutId = removeSource(this._transitionTimeoutId);
-                this._debug('No usable location source; leaving current appearance unchanged');
+    _setOverride(choice, until) {
+        this._override = choice;
+        this._until = until;
+        if (Number(this._settings.get_int64('override-until')) !== until)
+            this._settings.set_int64('override-until', until);
+        if (this._settings.get_string('temporary-override') !== choice)
+            this._settings.set_string('temporary-override', choice);
+    }
+
+    _chooseOverride(choice) {
+        let until = 0;
+        if (choice !== 'none' && this._location) {
+            const {latitude, longitude} = this._location;
+            until = nextSolarTransition(this._now(), latitude, longitude)?.getTime() ?? 0;
+        }
+        this._setOverride(until ? choice : 'none', until);
+        this._recompute();
+    }
+
+    _recompute() {
+        this._transitionId = this._remove(this._transitionId);
+        const now = this._now();
+        if (!this._location || this._until <= now.getTime() || this._override === 'none')
+            this._setOverride('none', 0);
+        if (!this._location)
+            return;
+
+        const {latitude, longitude} = this._location;
+        const state = classifySolarState(now, latitude, longitude);
+        const override = schemeForTemporaryOverride(this._override, SCHEME_DEFAULT, SCHEME_DARK);
+        const scheme = override ?? state.scheme;
+        const current = this._desktop.get_string(SCHEME);
+        if (current !== scheme && !(override === SCHEME_DEFAULT && current === 'prefer-light'))
+            this._writeScheme(scheme);
+
+        // A polar midnight recheck is not the end of an override. Resume
+        // and unlock also pass through here, even if the timer never ran.
+        const deadline = Math.min(state.nextCheck.getTime(), this._until || Infinity);
+        this._transitionId = this._schedule('next transition', (deadline - now.getTime()) / 1000, () => {
+            this._transitionId = 0;
+            this._recompute();
+        });
+    }
+
+    _writeScheme(scheme) {
+        if (!this._desktop.is_writable(SCHEME))
+            return;
+        this._writing = true;
+        try {
+            this._animate();
+            if (this._desktop.set_string(SCHEME, scheme)) {
+                this._observed = scheme;
+                this._lastApplied = scheme;
+                this._debug(`Set appearance to ${scheme}`);
             }
         } finally {
-            if (this._activeLocationRequest === request)
-                this._activeLocationRequest = null;
+            this._writing = false;
         }
-    }
-
-    _setLocation(location) {
-        if (!isValidCoordinate(location.latitude, location.longitude))
-            return;
-
-        const timestamp = location.timestamp || nowUnixSeconds();
-        this._location = {
-            latitude: location.latitude,
-            longitude: location.longitude,
-            timestamp,
-            source: location.source,
-        };
-
-        this._settings.set_double('cached-latitude', location.latitude);
-        this._settings.set_double('cached-longitude', location.longitude);
-        this._settings.set_int64('cached-location-timestamp', timestamp);
-        this._debug(`Using ${location.source} coordinates (${describeLocationAge(timestamp)})`);
-    }
-
-    _recomputeAndSchedule(reason, {forceTransition}) {
-        this._transitionTimeoutId = removeSource(this._transitionTimeoutId);
-
-        if (!this._settings.get_boolean('automatic-switching')) {
-            this._debug(`Automatic switching disabled; skipped ${reason}`);
-            return;
-        }
-
-        if (!this._location) {
-            this._debug(`No location for ${reason}; skipped appearance update`);
-            return;
-        }
-
-        const now = new Date();
-        const state = classifySolarState(now, this._location.latitude, this._location.longitude);
-        this._debug(`${reason}: ${state.period}; ${describeLocationAge(this._location.timestamp)}`);
-
-        if (this._temporaryOverride === 'none')
-            this._maybeApplyScheme(state.scheme, reason, {forceTransition});
-        else
-            this._applyTemporaryOverride();
-
-        if (state.nextCheck) {
-            const secondsUntilCheck = (state.nextCheck.getTime() - now.getTime()) / 1000;
-            this._transitionTimeoutId = addTimeoutSeconds('next transition',
-                secondsUntilCheck, () => {
-                    this._transitionTimeoutId = 0;
-                    if (this._temporaryOverride !== 'none') {
-                        this._temporaryOverride = 'none';
-                        this._settings.set_string('temporary-override', 'none');
-                    }
-                    this._manualOverride = false;
-                    this._recomputeAndSchedule('scheduled-transition', {forceTransition: true});
-                });
-        }
-    }
-
-    _applyTemporaryOverride() {
-        const scheme = schemeForTemporaryOverride(this._temporaryOverride,
-            SCHEME_DEFAULT, SCHEME_DARK);
-
-        if (!scheme)
-            return;
-
-        this._manualOverride = true;
-        this._lastAppliedScheme = null;
-
-        if (this._interfaceSettings.get_string(COLOR_SCHEME_KEY) !== scheme) {
-            this._runScreenTransition();
-            this._interfaceSettings.set_string(COLOR_SCHEME_KEY, scheme);
-        }
-    }
-
-    _maybeApplyScheme(scheme, reason, {forceTransition}) {
-        const decision = shouldApplyScheme({
-            scheme,
-            currentScheme: this._interfaceSettings.get_string(COLOR_SCHEME_KEY),
-            manualOverride: this._manualOverride,
-            forceTransition,
-            validSchemes: [SCHEME_DARK, SCHEME_DEFAULT],
-        });
-
-        if (decision.action === 'ignore')
-            return;
-
-        if (decision.action === 'defer') {
-            this._debug(`Manual override active; deferred ${scheme} for ${reason}`);
-            return;
-        }
-
-        if (decision.action === 'record') {
-            this._lastAppliedScheme = decision.lastAppliedScheme;
-            return;
-        }
-
-        this._setColorScheme(scheme, reason);
-    }
-
-    _setColorScheme(scheme, reason) {
-        this._lastAppliedScheme = scheme;
-        this._manualOverride = false;
-        this._runScreenTransition();
-        this._interfaceSettings.set_string(COLOR_SCHEME_KEY, scheme);
-        this._debug(`${reason}: set color-scheme to ${scheme}`);
-    }
-
-    _runScreenTransition() {
-        // This is the same transition GNOME Shell's Dark Style Quick Settings
-        // toggle starts immediately before changing color-scheme. GNOME Shell
-        // 51 moved the transition from LayoutManager to Main; prefer its new
-        // location and retain the old one for Shell 45–50.
-        runScreenTransition(Main);
     }
 
     _debug(message) {

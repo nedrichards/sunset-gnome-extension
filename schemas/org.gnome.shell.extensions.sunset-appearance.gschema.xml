@@ -1,9 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
-  <enum id="org.gnome.shell.extensions.sunset-appearance.TransitionMode">
-    <value nick="civil" value="0"/>
-  </enum>
-
   <enum id="org.gnome.shell.extensions.sunset-appearance.TemporaryOverride">
     <value nick="none" value="0"/>
     <value nick="light" value="1"/>
@@ -52,10 +48,9 @@
       <summary>Unix time of the last location request in seconds</summary>
     </key>
 
-    <key name="transition-mode" enum="org.gnome.shell.extensions.sunset-appearance.TransitionMode">
-      <default>'civil'</default>
-      <summary>Transition mode</summary>
-      <description>The solar transition mode. Version 1 exposes only civil twilight.</description>
+    <key name="override-until" type="x">
+      <default>0</default>
+      <summary>Expiry of the current appearance override in Unix milliseconds</summary>
     </key>
 
     <key name="temporary-override" enum="org.gnome.shell.extensions.sunset-appearance.TemporaryOverride">
