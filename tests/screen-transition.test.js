@@ -5,28 +5,50 @@ function assert(condition, message) {
         throw new Error(message);
 }
 
-{
-    let newApiRuns = 0;
-    let legacyApiRuns = 0;
-    runScreenTransition({
-        screenTransition: {run: () => newApiRuns++},
-        layoutManager: {
-            screenTransition: {run: () => legacyApiRuns++},
+function makeTransition() {
+    return {
+        runs: 0,
+        run() {
+            this.runs++;
         },
-    });
-    assert(newApiRuns === 1, 'Should use Main.screenTransition when it is available');
-    assert(legacyApiRuns === 0, 'Should not use the legacy API when the new API is available');
+    };
 }
 
 {
-    let legacyApiRuns = 0;
+    const direct = makeTransition();
+    const fallback = makeTransition();
     runScreenTransition({
-        layoutManager: {
-            screenTransition: {run: () => legacyApiRuns++},
-        },
+        screenTransition: direct,
+        layoutManager: {screenTransition: fallback},
     });
-    assert(legacyApiRuns === 1,
-        'Should fall back to Main.layoutManager.screenTransition on Shell 45 through 50');
+    assert(direct.runs === 1, 'Should use Main.screenTransition when available');
+    assert(fallback.runs === 0, 'Should only animate once');
 }
+
+for (const screenTransition of [undefined, null, {}, {run: false}]) {
+    const fallback = makeTransition();
+    runScreenTransition({
+        screenTransition,
+        layoutManager: {screenTransition: fallback},
+    });
+    assert(fallback.runs === 1, 'Should use the layout manager when Main lacks run()');
+}
+
+// Missing or failing Shell APIs must never interrupt an appearance change.
+runScreenTransition({});
+runScreenTransition({layoutManager: {}});
+runScreenTransition({layoutManager: {screenTransition: {run: false}}});
+runScreenTransition({
+    get screenTransition() {
+        throw new Error('Shell is shutting down');
+    },
+});
+const failing = {
+    run() {
+        throw new Error('Animation unavailable');
+    },
+};
+runScreenTransition({screenTransition: failing});
+runScreenTransition({layoutManager: {screenTransition: failing}});
 
 (globalThis.print ?? console.log)('screen transition tests passed');
