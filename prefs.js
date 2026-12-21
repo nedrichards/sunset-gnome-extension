@@ -1,6 +1,7 @@
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
+import {readLocation} from './lib/location.js';
+import {addTimeoutSeconds, removeSource} from './shell/timers.js';
 import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
@@ -8,28 +9,16 @@ import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/ex
 import {
     classifySolarState,
     describeLocationAge,
-    isValidCoordinate,
     SCHEME_DARK,
 } from './lib/solar.js';
 
 const INTERFACE_SCHEMA = 'org.gnome.desktop.interface';
 const COLOR_SCHEME_KEY = 'color-scheme';
-const STATUS_REFRESH_SECONDS = 60;
-
-function formatCoordinates(latitude, longitude, timestamp) {
-    if (!timestamp)
-        return 'No cached location';
-
-    return `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
-}
-
-function formatTime(date) {
-    return new Intl.DateTimeFormat(undefined, {
-        weekday: 'long',
-        hour: '2-digit',
-        minute: '2-digit',
-    }).format(date);
-}
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+    weekday: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+});
 
 function formatScheme(scheme) {
     return scheme === SCHEME_DARK ? 'Dark' : 'Light or system default';
@@ -108,68 +97,6 @@ export default class SunsetAppearancePreferences extends ExtensionPreferences {
         locationAgeRow.add_suffix(locationAgeLabel);
         statusLocationGroup.add(locationAgeRow);
 
-        const refreshStatus = () => {
-            const latitude = settings.get_double('cached-latitude');
-            const longitude = settings.get_double('cached-longitude');
-            const timestamp = Number(settings.get_int64('cached-location-timestamp'));
-            const hasLocation = Boolean(timestamp) && isValidCoordinate(latitude, longitude);
-
-            const temporaryOverride = settings.get_string('temporary-override');
-            overrideLabel.set_label(temporaryOverride === 'none'
-                ? 'None'
-                : `${temporaryOverride === 'dark' ? 'Dark' : 'Light'} until next switch`);
-            currentAppearanceLabel.set_label(formatScheme(
-                interfaceSettings.get_string(COLOR_SCHEME_KEY)));
-            statusCoordinatesLabel.set_label(formatCoordinates(latitude, longitude, timestamp));
-            locationAgeLabel.set_label(timestamp
-                ? describeLocationAge(timestamp)
-                : 'No cached location');
-
-            if (!hasLocation) {
-                currentPeriodLabel.set_label('Waiting for a location');
-                nextSwitchLabel.set_label('Unavailable');
-                return;
-            }
-
-            const state = classifySolarState(new Date(), latitude, longitude);
-            const period = state.isNight ? 'Night' : 'Day';
-            currentPeriodLabel.set_label(state.period === 'always-night' || state.period === 'always-day'
-                ? `${period} (polar conditions)`
-                : period);
-
-            if (!settings.get_boolean('automatic-switching')) {
-                nextSwitchLabel.set_label('Automatic switching is off');
-            } else if (state.nextTransition) {
-                nextSwitchLabel.set_label(`${state.isNight ? 'Light' : 'Dark'} at ${formatTime(state.nextTransition)}`);
-            } else {
-                nextSwitchLabel.set_label('Rechecking at midnight');
-            }
-        };
-
-        const statusSignalIds = [
-            settings.connect('changed::automatic-switching', refreshStatus),
-            settings.connect('changed::cached-latitude', refreshStatus),
-            settings.connect('changed::cached-longitude', refreshStatus),
-            settings.connect('changed::cached-location-timestamp', refreshStatus),
-            settings.connect('changed::temporary-override', refreshStatus),
-        ];
-        const interfaceSignalId = interfaceSettings.connect(`changed::${COLOR_SCHEME_KEY}`, refreshStatus);
-        const statusRefreshId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT,
-            STATUS_REFRESH_SECONDS, () => {
-                refreshStatus();
-                return GLib.SOURCE_CONTINUE;
-            });
-
-        window.connect('close-request', () => {
-            for (const signalId of statusSignalIds)
-                settings.disconnect(signalId);
-            interfaceSettings.disconnect(interfaceSignalId);
-            GLib.Source.remove(statusRefreshId);
-            return false;
-        });
-
-        refreshStatus();
-
         const page = new Adw.PreferencesPage({
             title: 'Settings',
             icon_name: 'emblem-system-symbolic',
@@ -211,7 +138,6 @@ export default class SunsetAppearancePreferences extends ExtensionPreferences {
             if (selected >= 0 && overrideControl.selected !== selected)
                 overrideControl.selected = selected;
         });
-        statusSignalIds.push(overrideSignalId);
         automationGroup.add(overrideControl);
 
         const debugRow = new Adw.SwitchRow({
@@ -221,12 +147,89 @@ export default class SunsetAppearancePreferences extends ExtensionPreferences {
             Gio.SettingsBindFlags.DEFAULT);
         automationGroup.add(debugRow);
 
-        const modeRow = new Adw.ActionRow({
-            title: 'Transition',
-            subtitle: 'Civil twilight',
+        let refreshId = 0;
+        let state = null;
+        const refreshStatus = () => {
+            refreshId = removeSource(refreshId);
+            const automatic = settings.get_boolean('automatic-switching');
+            const location = readLocation(settings);
+            overrideControl.sensitive = automatic && Boolean(location);
+            if (!statusPage.get_mapped())
+                return;
+
+            const choice = settings.get_string('temporary-override');
+            overrideLabel.label = choice === 'none'
+                ? 'None'
+                : `${choice === 'dark' ? 'Dark' : 'Light'} until next switch`;
+            currentAppearanceLabel.label = formatScheme(interfaceSettings.get_string(COLOR_SCHEME_KEY));
+            if (!location) {
+                statusCoordinatesLabel.label = 'No cached location';
+                locationAgeLabel.label = 'Unknown';
+                currentPeriodLabel.label = automatic ? 'Waiting for a location' : 'Unavailable';
+                nextSwitchLabel.label = automatic ? 'Unavailable' : 'Automatic switching is off';
+                return;
+            }
+
+            const {latitude, longitude, timestamp, source} = location;
+            statusCoordinatesLabel.label = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
+            locationAgeLabel.label = timestamp ? describeLocationAge(timestamp) : 'Unknown';
+            statusCoordinatesRow.subtitle = {
+                'night-light': 'Night Light',
+                portal: 'Location portal',
+            }[source] ?? 'Previous location';
+
+            const now = new Date();
+            if (!state || now >= state.nextCheck)
+                state = classifySolarState(now, latitude, longitude);
+            const period = state.isNight ? 'Night' : 'Day';
+            currentPeriodLabel.label = state.period.startsWith('always-')
+                ? `${period} (polar conditions)`
+                : period;
+            if (!automatic)
+                nextSwitchLabel.label = 'Automatic switching is off';
+            else if (state.nextTransition)
+                nextSwitchLabel.label = `${state.isNight ? 'Light' : 'Dark'} at ${timeFormat.format(state.nextTransition)}`;
+            else
+                nextSwitchLabel.label = 'Rechecking at midnight';
+
+            // Only a recent, timestamped fix needs a minute-by-minute age.
+            const age = now.getTime() / 1000 - timestamp;
+            const ageInterval = age < 7200 ? 60 : 3600;
+            const delay = Math.min((state.nextCheck - now) / 1000, timestamp ? ageInterval : Infinity);
+            refreshId = addTimeoutSeconds('visible status', delay, () => {
+                refreshId = 0;
+                refreshStatus();
+            });
+        };
+        function invalidateStatus() {
+            state = null;
+            refreshStatus();
+        }
+
+        const statusSignalIds = [
+            overrideSignalId,
+            settings.connect('changed::automatic-switching', refreshStatus),
+            settings.connect('changed::cached-latitude', invalidateStatus),
+            settings.connect('changed::cached-longitude', invalidateStatus),
+            settings.connect('changed::cached-location-timestamp', invalidateStatus),
+            settings.connect('changed::cached-location-source', invalidateStatus),
+            settings.connect('changed::temporary-override', refreshStatus),
+        ];
+        const interfaceSignalId = interfaceSettings.connect(`changed::${COLOR_SCHEME_KEY}`, refreshStatus);
+        const mapId = statusPage.connect('map', invalidateStatus);
+        const unmapId = statusPage.connect('unmap', () => {
+            refreshId = removeSource(refreshId);
         });
-        modeRow.set_sensitive(false);
-        automationGroup.add(modeRow);
+        window.connect('close-request', () => {
+            for (const signalId of statusSignalIds)
+                settings.disconnect(signalId);
+            interfaceSettings.disconnect(interfaceSignalId);
+            statusPage.disconnect(mapId);
+            statusPage.disconnect(unmapId);
+            refreshId = removeSource(refreshId);
+            return false;
+        });
+        refreshStatus();
 
         window.set_default_size(460, 360);
     }
