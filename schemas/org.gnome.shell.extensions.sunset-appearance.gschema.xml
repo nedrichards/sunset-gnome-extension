@@ -19,6 +19,12 @@
       <description>Whether the extension should write diagnostic messages to the GNOME Shell log.</description>
     </key>
 
+    <key name="manual-location" type="(bsdd)">
+      <default>(false, '', 0.0, 0.0)</default>
+      <summary>Use a fixed location for the schedule</summary>
+      <description>Enabled, place name, latitude and longitude. The last manual choice is kept separately from automatic fixes.</description>
+    </key>
+
     <key name="cached-latitude" type="d">
       <default>0.0</default>
       <summary>Cached latitude</summary>

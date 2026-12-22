@@ -1,236 +1,174 @@
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
-import {readLocation} from './lib/location.js';
-import {addTimeoutSeconds, removeSource} from './shell/timers.js';
 import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-import {
-    classifySolarState,
-    describeLocationAge,
-    SCHEME_DARK,
-} from './lib/solar.js';
+import {appearancePicker} from './lib/appearance-picker.js';
+import {readLocation, readManualLocation} from './lib/location.js';
+import {automaticLocationName, showLocationPicker} from './lib/location-picker.js';
+import {classifySolarState, SCHEME_DARK} from './lib/solar.js';
+import {addTimeoutSeconds, removeSource} from './shell/timers.js';
 
-const INTERFACE_SCHEMA = 'org.gnome.desktop.interface';
-const COLOR_SCHEME_KEY = 'color-scheme';
-const timeFormat = new Intl.DateTimeFormat(undefined, {
-    weekday: 'long',
-    hour: '2-digit',
-    minute: '2-digit',
-});
-
-function formatScheme(scheme) {
-    return scheme === SCHEME_DARK ? 'Dark' : 'Light or system default';
+function formatTime(date, desktop) {
+    const twelve = desktop.get_string('clock-format') === '12h';
+    return date.toLocaleTimeString(undefined, {
+        hourCycle: twelve ? 'h12' : 'h23', hour: twelve ? 'numeric' : '2-digit', minute: '2-digit',
+    });
 }
 
-function statusLabel() {
-    return new Gtk.Label({
-        halign: Gtk.Align.END,
-        valign: Gtk.Align.CENTER,
-        xalign: 1,
-        wrap: true,
-        max_width_chars: 24,
-    });
+function when(date, now, desktop) {
+    const time = formatTime(date, desktop);
+    if (date.toDateString() === now.toDateString())
+        return `at ${time}`;
+
+    const tomorrow = new Date(now);
+    tomorrow.setDate(now.getDate() + 1);
+    const day = date.toDateString() === tomorrow.toDateString() ? 'tomorrow'
+        : date.toLocaleDateString(undefined, {day: 'numeric', month: 'long'});
+    return `${day} at ${time}`;
+}
+
+function describeSchedule(state, choice, until, now, desktop) {
+    const period = state.isNight ? 'Night' : 'Day';
+    const polar = state.period.startsWith('always-');
+    if (choice !== 'none' && until > now.getTime())
+        return `${period} · Schedule resumes ${when(new Date(until), now, desktop)}`;
+    if (!state.nextTransition)
+        return polar ? `Polar ${period.toLowerCase()} · Checking again at midnight` : `${period} · No change before midnight`;
+
+    const next = state.isNight ? 'Light' : 'Dark';
+    return `${period} · ${next} ${when(state.nextTransition, now, desktop)}`;
 }
 
 export default class SunsetAppearancePreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
-        const interfaceSettings = new Gio.Settings({schema_id: INTERFACE_SCHEMA});
-
-        const statusPage = new Adw.PreferencesPage({
-            title: 'Status',
-            icon_name: 'dialog-information-symbolic',
-        });
-        window.add(statusPage);
-
-        const scheduleGroup = new Adw.PreferencesGroup({
-            title: 'Schedule',
-        });
-        statusPage.add(scheduleGroup);
-
-        const currentAppearanceRow = new Adw.ActionRow({
-            title: 'Current appearance',
-        });
-        const currentAppearanceLabel = statusLabel();
-        currentAppearanceRow.add_suffix(currentAppearanceLabel);
-        scheduleGroup.add(currentAppearanceRow);
-
-        const currentPeriodRow = new Adw.ActionRow({
-            title: 'Current solar period',
-        });
-        const currentPeriodLabel = statusLabel();
-        currentPeriodRow.add_suffix(currentPeriodLabel);
-        scheduleGroup.add(currentPeriodRow);
-
-        const nextSwitchRow = new Adw.ActionRow({
-            title: 'Next switch',
-        });
-        const nextSwitchLabel = statusLabel();
-        nextSwitchRow.add_suffix(nextSwitchLabel);
-        scheduleGroup.add(nextSwitchRow);
-
-        const overrideRow = new Adw.ActionRow({
-            title: 'Temporary override',
-        });
-        const overrideLabel = statusLabel();
-        overrideRow.add_suffix(overrideLabel);
-        scheduleGroup.add(overrideRow);
-
-        const statusLocationGroup = new Adw.PreferencesGroup({
-            title: 'Location',
-        });
-        statusPage.add(statusLocationGroup);
-
-        const statusCoordinatesRow = new Adw.ActionRow({
-            title: 'Cached coordinates',
-        });
-        const statusCoordinatesLabel = statusLabel();
-        statusCoordinatesRow.add_suffix(statusCoordinatesLabel);
-        statusLocationGroup.add(statusCoordinatesRow);
-
-        const locationAgeRow = new Adw.ActionRow({
-            title: 'Location age',
-        });
-        const locationAgeLabel = statusLabel();
-        locationAgeRow.add_suffix(locationAgeLabel);
-        statusLocationGroup.add(locationAgeRow);
-
-        const page = new Adw.PreferencesPage({
-            title: 'Settings',
-            icon_name: 'emblem-system-symbolic',
-        });
+        const desktop = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+        window.set_default_size(480, 576);
+        window.search_enabled = false;
+        const page = new Adw.PreferencesPage({title: 'Sunset Appearance'});
         window.add(page);
 
-        const automationGroup = new Adw.PreferencesGroup({
-            title: 'Automation',
+        const appearance = new Adw.PreferencesGroup();
+        page.add(appearance);
+        const title = new Gtk.Label({css_classes: ['title-1']});
+        const status = new Gtk.Label({wrap: true, justify: Gtk.Justification.CENTER, margin_top: 4});
+        const picker = appearancePicker(settings);
+        picker.box.margin_top = 18;
+        const hint = new Gtk.Label({
+            wrap: true, justify: Gtk.Justification.CENTER, margin_top: 10,
+            css_classes: ['dim-label', 'caption'],
         });
-        page.add(automationGroup);
+        for (const widget of [title, status, picker.box, hint])
+            appearance.add(widget);
 
-        const automaticRow = new Adw.SwitchRow({
+        const schedule = new Adw.PreferencesGroup();
+        page.add(schedule);
+        const automatic = new Adw.SwitchRow({
             title: 'Automatic switching',
+            subtitle: 'Light at civil dawn, dark at civil dusk',
         });
-        settings.bind('automatic-switching', automaticRow, 'active',
-            Gio.SettingsBindFlags.DEFAULT);
-        automationGroup.add(automaticRow);
+        settings.bind('automatic-switching', automatic, 'active', Gio.SettingsBindFlags.DEFAULT);
+        automatic.add_prefix(new Gtk.Image({icon_name: 'preferences-system-time-symbolic'}));
+        schedule.add(automatic);
+        const events = new Gtk.Box({homogeneous: true, margin_top: 10, margin_bottom: 10});
+        const times = new Adw.PreferencesRow({child: events, activatable: false, focusable: false});
+        function timeColumn(label, icon) {
+            const column = new Gtk.Box({spacing: 10, halign: Gtk.Align.CENTER});
+            column.append(new Gtk.Image({icon_name: icon, pixel_size: 22}));
+            const text = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+            text.append(new Gtk.Label({label, xalign: 0, css_classes: ['caption', 'dim-label']}));
+            const value = new Gtk.Label({xalign: 0, css_classes: ['numeric', 'heading']});
+            text.append(value);
+            column.append(text);
+            events.append(column);
+            return value;
+        }
+        const dawn = timeColumn('Civil dawn', 'daytime-sunrise-symbolic');
+        const dusk = timeColumn('Civil dusk', 'daytime-sunset-symbolic');
+        schedule.add(times);
 
-        const overrideModel = new Gtk.StringList();
-        // Keep the selected value short: ComboRow gives the suffix only a
-        // narrow column in the compact preferences window. The row subtitle
-        // supplies the shared expiry detail instead of repeating it in every
-        // option.
-        overrideModel.append('Scheduled');
-        overrideModel.append('Light');
-        overrideModel.append('Dark');
-        const overrideValues = ['none', 'light', 'dark'];
-        const overrideControl = new Adw.ComboRow({
-            title: 'Temporary appearance',
-            subtitle: 'Ends at the next civil dawn or dusk',
-            model: overrideModel,
-            selected: overrideValues.indexOf(settings.get_string('temporary-override')),
-        });
-        overrideControl.connect('notify::selected', () => {
-            settings.set_string('temporary-override', overrideValues[overrideControl.selected]);
-        });
-        const overrideSignalId = settings.connect('changed::temporary-override', () => {
-            const selected = overrideValues.indexOf(settings.get_string('temporary-override'));
-            if (selected >= 0 && overrideControl.selected !== selected)
-                overrideControl.selected = selected;
-        });
-        automationGroup.add(overrideControl);
+        const locationRow = new Adw.ActionRow({title: 'Location', activatable: true, use_markup: false});
+        locationRow.add_prefix(new Gtk.Image({icon_name: 'mark-location-symbolic'}));
+        locationRow.add_suffix(new Gtk.Image({icon_name: 'go-next-symbolic'}));
+        locationRow.connect('activated', () => showLocationPicker(window, settings));
+        schedule.add(locationRow);
 
-        const debugRow = new Adw.SwitchRow({
+        const advanced = new Adw.PreferencesGroup();
+        page.add(advanced);
+        const more = new Adw.ExpanderRow({title: 'Advanced'});
+        advanced.add(more);
+        const debug = new Adw.SwitchRow({
             title: 'Debug logging',
+            subtitle: 'Write diagnostic messages to the GNOME Shell log',
         });
-        settings.bind('debug-logging', debugRow, 'active',
-            Gio.SettingsBindFlags.DEFAULT);
-        automationGroup.add(debugRow);
+        settings.bind('debug-logging', debug, 'active', Gio.SettingsBindFlags.DEFAULT);
+        more.add_row(debug);
 
         let refreshId = 0;
-        let state = null;
-        const refreshStatus = () => {
+        function refresh() {
             refreshId = removeSource(refreshId);
-            const automatic = settings.get_boolean('automatic-switching');
-            const location = readLocation(settings);
-            overrideControl.sensitive = automatic && Boolean(location);
-            if (!statusPage.get_mapped())
+            if (!page.get_mapped())
                 return;
 
+            const enabled = settings.get_boolean('automatic-switching');
+            const manual = readManualLocation(settings);
+            const location = manual.enabled ? manual.place : readLocation(settings);
+            const dark = desktop.get_string('color-scheme') === SCHEME_DARK;
+            title.label = dark ? 'Dark appearance' : 'Light appearance';
+            locationRow.subtitle = manual.enabled
+                ? location?.name ?? 'Choose a place'
+                : `Automatic · ${automaticLocationName(location)}`;
             const choice = settings.get_string('temporary-override');
-            overrideLabel.label = choice === 'none'
-                ? 'None'
-                : `${choice === 'dark' ? 'Dark' : 'Light'} until next switch`;
-            currentAppearanceLabel.label = formatScheme(interfaceSettings.get_string(COLOR_SCHEME_KEY));
-            if (!location) {
-                statusCoordinatesLabel.label = 'No cached location';
-                locationAgeLabel.label = 'Unknown';
-                currentPeriodLabel.label = automatic ? 'Waiting for a location' : 'Unavailable';
-                nextSwitchLabel.label = automatic ? 'Unavailable' : 'Automatic switching is off';
-                return;
+            picker.select(choice);
+            picker.box.sensitive = enabled && Boolean(location);
+            times.visible = Boolean(location);
+            times.sensitive = enabled;
+            if (!enabled) {
+                status.label = 'Automatic switching is off';
+                hint.label = 'Your current appearance will stay in place.';
+            } else if (!location) {
+                status.label = 'Waiting for a location';
+                hint.label = 'Choose a city or use GNOME Location Services.';
+            } else {
+                hint.label = choice === 'none' ? 'Light and Dark last until the next civil dawn or dusk.'
+                    : 'Choose Schedule to resume automatic switching now.';
             }
-
-            const {latitude, longitude, timestamp, source} = location;
-            statusCoordinatesLabel.label = `${latitude.toFixed(4)}, ${longitude.toFixed(4)}`;
-            locationAgeLabel.label = timestamp ? describeLocationAge(timestamp) : 'Unknown';
-            statusCoordinatesRow.subtitle = {
-                'night-light': 'Night Light',
-                portal: 'Location portal',
-            }[source] ?? 'Previous location';
+            if (!location)
+                return;
 
             const now = new Date();
-            if (!state || now >= state.nextCheck)
-                state = classifySolarState(now, latitude, longitude);
-            const period = state.isNight ? 'Night' : 'Day';
-            currentPeriodLabel.label = state.period.startsWith('always-')
-                ? `${period} (polar conditions)`
-                : period;
-            if (!automatic)
-                nextSwitchLabel.label = 'Automatic switching is off';
-            else if (state.nextTransition)
-                nextSwitchLabel.label = `${state.isNight ? 'Light' : 'Dark'} at ${timeFormat.format(state.nextTransition)}`;
-            else
-                nextSwitchLabel.label = 'Rechecking at midnight';
+            const state = classifySolarState(now, location.latitude, location.longitude);
+            dawn.label = state.dawn ? formatTime(state.dawn, desktop) : 'None today';
+            dusk.label = state.dusk ? formatTime(state.dusk, desktop) : 'None today';
+            const until = Number(settings.get_int64('override-until'));
+            if (enabled)
+                status.label = describeSchedule(state, choice, until, now, desktop);
 
-            // Only a recent, timestamped fix needs a minute-by-minute age.
-            const age = now.getTime() / 1000 - timestamp;
-            const ageInterval = age < 7200 ? 60 : 3600;
-            const delay = Math.min((state.nextCheck - now) / 1000, timestamp ? ageInterval : Infinity);
-            refreshId = addTimeoutSeconds('visible status', delay, () => {
+            // Refresh the calendar day even if the next crossing is tomorrow.
+            const midnight = new Date(now).setHours(24, 0, 0, 0);
+            const deadline = Math.min(midnight, state.nextCheck.getTime(), until > now ? until : Infinity);
+            refreshId = addTimeoutSeconds('visible preferences', (deadline - now) / 1000, () => {
                 refreshId = 0;
-                refreshStatus();
+                refresh();
             });
-        };
-        function invalidateStatus() {
-            state = null;
-            refreshStatus();
         }
 
-        const statusSignalIds = [
-            overrideSignalId,
-            settings.connect('changed::automatic-switching', refreshStatus),
-            settings.connect('changed::cached-latitude', invalidateStatus),
-            settings.connect('changed::cached-longitude', invalidateStatus),
-            settings.connect('changed::cached-location-timestamp', invalidateStatus),
-            settings.connect('changed::cached-location-source', invalidateStatus),
-            settings.connect('changed::temporary-override', refreshStatus),
+        const signals = [
+            [settings, settings.connect('changed', refresh)],
+            [desktop, desktop.connect('changed::color-scheme', refresh)],
+            [desktop, desktop.connect('changed::clock-format', refresh)],
+            [page, page.connect('map', refresh)],
+            [page, page.connect('unmap', () => {
+                refreshId = removeSource(refreshId);
+            })],
         ];
-        const interfaceSignalId = interfaceSettings.connect(`changed::${COLOR_SCHEME_KEY}`, refreshStatus);
-        const mapId = statusPage.connect('map', invalidateStatus);
-        const unmapId = statusPage.connect('unmap', () => {
-            refreshId = removeSource(refreshId);
-        });
         window.connect('close-request', () => {
-            for (const signalId of statusSignalIds)
-                settings.disconnect(signalId);
-            interfaceSettings.disconnect(interfaceSignalId);
-            statusPage.disconnect(mapId);
-            statusPage.disconnect(unmapId);
+            for (const [object, id] of signals)
+                object.disconnect(id);
             refreshId = removeSource(refreshId);
             return false;
         });
-        refreshStatus();
-
-        window.set_default_size(460, 360);
     }
 }

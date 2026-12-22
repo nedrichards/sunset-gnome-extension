@@ -4,7 +4,7 @@ import {
     SCHEME_DARK, SCHEME_DEFAULT, classifySolarState, nextSolarTransition,
 } from '../lib/solar.js';
 import {
-    nightLightLocation, readLocation, saveLocation, secondsUntilRefresh, REFRESH_SECONDS,
+    nightLightLocation, readLocation, readManualLocation, saveLocation, secondsUntilRefresh, REFRESH_SECONDS,
 } from '../lib/location.js';
 import {
     schemeForTemporaryOverride, shouldRestoreOnDisable,
@@ -78,7 +78,7 @@ export class SunsetAppearanceController {
         this._cancelLocation();
     }
 
-    _syncAutomation() {
+    _syncAutomation(locationChanged = false) {
         this._stop();
         if (!this._settings.get_boolean('automatic-switching')) {
             this._setOverride('none', 0);
@@ -88,7 +88,9 @@ export class SunsetAppearanceController {
         }
 
         this._baseline ??= this._desktop.get_string(SCHEME);
-        this._location = readLocation(this._settings);
+        const manual = readManualLocation(this._settings);
+        this._location = manual.enabled ? manual.place : readLocation(this._settings);
+        this._listen(this._settings, 'changed::manual-location', () => this._syncAutomation(true));
         this._override = this._settings.get_string('temporary-override');
         this._until = Number(this._settings.get_int64('override-until'));
         this._listen(this._settings, 'changed::temporary-override', () => {
@@ -109,10 +111,19 @@ export class SunsetAppearanceController {
                 this._baseline = scheme;
         });
         this._observed = this._desktop.get_string(SCHEME);
+        const resume = manual.enabled ? () => this._recompute() : () => this._resync();
         this._listen(this._loginManager(), 'prepare-for-sleep', (_manager, asleep) => {
             if (!asleep)
-                this._resync();
+                resume();
         });
+        // A deliberate move changes the next crossing, including the end
+        // of an active override. Never revive an already expired choice.
+        if (locationChanged && this._until > this._now().getTime())
+            this._updateOverride(this._override);
+        if (manual.enabled) {
+            this._recompute();
+            return;
+        }
         this._listen(this._nightLight, `changed::${NIGHT_LIGHT}`, () => {
             if (this._useNightLight(true))
                 this._recompute();
@@ -193,13 +204,17 @@ export class SunsetAppearanceController {
             this._settings.set_string('temporary-override', choice);
     }
 
-    _chooseOverride(choice) {
+    _updateOverride(choice) {
         let until = 0;
         if (choice !== 'none' && this._location) {
             const {latitude, longitude} = this._location;
             until = nextSolarTransition(this._now(), latitude, longitude)?.getTime() ?? 0;
         }
         this._setOverride(until ? choice : 'none', until);
+    }
+
+    _chooseOverride(choice) {
+        this._updateOverride(choice);
         this._recompute();
     }
 

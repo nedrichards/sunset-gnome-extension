@@ -7,7 +7,9 @@ ARCHIVE="$ROOT_DIR/build/sunset-appearance@nedrichards.com.shell-extension.zip"
 EXPECTED=(
     COPYING
     extension.js
+    lib/appearance-picker.js
     lib/appearance-policy.js
+    lib/location-picker.js
     lib/location.js
     lib/screen-transition.js
     lib/solar.js

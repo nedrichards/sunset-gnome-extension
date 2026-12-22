@@ -477,11 +477,11 @@ function runNorthernPolarSuite() {
 }
 
 function runLocationAgeSuite() {
-    assert(describeLocationAge(1000, 1040) === 'location age under 2 minutes',
+    assert(describeLocationAge(1000, 1040) === 'Less than 2 minutes ago',
         'Short location ages should be rounded to a friendly phrase');
-    assert(describeLocationAge(1000, 1000 + (58 * 60)) === 'location age 58 minutes',
+    assert(describeLocationAge(1000, 1000 + (58 * 60)) === '58 minutes ago',
         'Minute-scale location ages should be shown in minutes');
-    assert(describeLocationAge(1000, 1000 + (7 * 24 * 60 * 60)) === 'location age 7 days',
+    assert(describeLocationAge(1000, 1000 + (7 * 24 * 60 * 60)) === '7 days ago',
         'Day-scale location ages should be shown in days');
 }
 

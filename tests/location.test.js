@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {
+    findCities,
+    indexCity,
     nightLightLocation,
+    parseCoordinates,
     readLocation,
     saveLocation,
     secondsUntilRefresh,
@@ -45,4 +48,25 @@ assert.deepEqual(nightLightLocation([51, -1], fix, 100000, true), fallback);
 assert.equal(secondsUntilRefresh(1000, 2000), REFRESH_SECONDS - 1000);
 assert.equal(secondsUntilRefresh(1000, 900), 0);
 assert.equal(secondsUntilRefresh(1000, 100000), 0);
-console.log('Location cache tests passed');
+for (const text of ['', ',', '1,', '10, 20, 30', '0x10, 2', '1e2, 0', '5, NaN', '91, 0', '0, -181'])
+    assert.equal(parseCoordinates(text), null, text);
+assert.deepEqual(parseCoordinates(' 51.5, -.12 '), {latitude: 51.5, longitude: -0.12});
+assert.deepEqual(parseCoordinates('+90, -180'), {latitude: 90, longitude: -180});
+assert.deepEqual(parseCoordinates('0, 0'), {latitude: 0, longitude: 0});
+const cities = [
+    {city: 'London', country: 'Canada', code: 'CA', timezone: 'America/Toronto'},
+    {city: 'London', country: 'Kiribati', code: 'KI', timezone: 'Pacific/Tarawa'},
+    {city: 'London', country: 'United States', code: 'US', timezone: 'America/New_York'},
+    {city: 'London', country: 'United Kingdom', code: 'GB', timezone: 'Europe/London'},
+    {city: 'London Colney', country: 'United Kingdom', code: 'GB', timezone: 'Europe/London'},
+    {city: 'Köln', english: 'Cologne', country: 'Germany', code: 'DE', timezone: 'Europe/Berlin'},
+].map(indexCity);
+const firstMatch = (query, timezone, code) => findCities(cities, query, timezone, code)[0].name;
+assert.equal(firstMatch('london', 'Europe/London', 'US'), 'London, United Kingdom');
+assert.equal(firstMatch(' LONDON ', 'UTC', 'GB'), 'London, United Kingdom');
+assert.equal(firstMatch('London', 'America/Toronto', 'CA'), 'London, Canada');
+assert.equal(firstMatch('London, UK', 'America/Toronto', 'CA'), 'London, United Kingdom');
+assert.equal(firstMatch('London Canada', 'Europe/London', 'GB'), 'London, Canada');
+for (const query of ['koln', 'Cologne'])
+    assert.equal(firstMatch(query, 'Europe/London', 'GB'), 'Köln, Germany');
+console.log('Location cache, coordinate and city search tests passed');

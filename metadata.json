@@ -2,7 +2,7 @@
   "uuid": "sunset-appearance@nedrichards.com",
   "name": "Sunset Appearance",
   "version-name": "1.0.0",
-  "description": "Switches GNOME to dark mode at civil dusk and back to the default appearance at civil dawn.\n\nSunset Appearance requests an approximate location through the desktop location portal or falls back to GNOME Night Light’s saved coordinates. It caches the coordinates locally, along with the timestamp when known, so it can calculate dawn and dusk even when location services are unavailable.",
+  "description": "Switches GNOME to dark mode at civil dusk and back to the default appearance at civil dawn.\n\nChoose a city or enter coordinates to use a fixed location without location requests. Automatic mode uses the desktop location portal or GNOME Night Light’s saved coordinates. The last automatic location and manual choice are saved locally.",
   "shell-version": [
     "45",
     "46",

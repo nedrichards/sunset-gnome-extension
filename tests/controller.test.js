@@ -204,3 +204,44 @@ check(requests.at(-1).provider.cancelled, 'Privacy change cancels pending reques
 app.destroy();
 check(!nightLight.changed && !resume && !timers.size, 'Release listeners');
 print('Controller lifecycle tests passed');
+
+function selectPlace(enabled, latitude = 35.68, longitude = 139.69) {
+    settings.set_value('manual-location', new GLib.Variant('(bsdd)', [enabled, 'Tokyo', latitude, longitude]));
+}
+time = '2026-12-24T01:00Z';
+cache(51.5, 0);
+settings.reset('last-location-request');
+privacy.set_boolean('enabled', true);
+nightLight.coordinates = [51.5, 0];
+app = start({privacy, nightLight});
+const pending = requests.at(-1);
+const requestCount = requests.length;
+check(scheme() === 'prefer-dark', 'Night in London');
+choose('dark');
+const londonExpiry = settings.get_int64('override-until');
+selectPlace(true);
+check(pending.provider.cancelled && !nightLight.changed, 'Choosing a city stops automatic location');
+check(settings.get_int64('override-until') > londonExpiry, 'Temporary choice now ends at Tokyo dusk');
+check(override() === 'dark', 'Keep an active choice across a location change');
+choose('none');
+check(scheme() === 'default', 'Day in Tokyo');
+pending.resolve({latitude: 50, longitude: 1, timestamp: now().getTime() / 1000, source: 'portal'});
+await Promise.resolve();
+check(settings.get_double('cached-latitude') === 51.5, 'A late fix must not replace the automatic cache');
+time = '2026-12-25T01:00Z';
+resume();
+app = cycle(app);
+check(timers.size === 1 && requests.length === requestCount, 'Manual location needs only solar transitions');
+check(scheme() === 'default', 'Manual location survives sleep and unlock');
+selectPlace(false);
+check(requests.length === requestCount + 1 && scheme() === 'prefer-dark', 'Restore automatic cache and refresh');
+selectPlace(true, 95, 0);
+check(!timers.size && requests.at(-1).provider.cancelled, 'Invalid fixed location must not enable tracking');
+automate(false);
+selectPlace(true);
+check(!timers.size && scheme() === 'prefer-dark', 'Choosing a place while paused has no side effects');
+automate(true);
+check(scheme() === 'default' && timers.size === 1, 'Resume at the selected location');
+app.destroy();
+check(!timers.size && !resume, 'Release manual schedule');
+print('Manual location tests passed');
