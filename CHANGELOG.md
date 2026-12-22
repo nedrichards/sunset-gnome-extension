@@ -1,15 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-22
 
-- Keep manual appearance choices through lock and sleep until the next civil dawn or dusk.
-- Handle civil twilight after midnight and days with a single crossing.
-- Stop background work when automation is off and limit location requests to once a day.
-- Use a private desktop portal session and show the source and known age of saved locations.
-- Keep appearance switching functional without Shell animations and refresh Status only while visible.
-- Exercise controller and location lifecycles in GJS on both CI architectures.
-
-- Strengthen hosted workflow security, native architecture coverage, diagnostics and reviewed release provenance.
+- See today’s dawn and dusk, the current appearance and the next change in one window. Choose **Light**, **Dark** or **Schedule** directly.
+- Search GNOME’s offline city list or enter coordinates to use a fixed location. Switch back to **Automatic** to use the last saved fix.
+- Keep temporary choices through sleep and screen lock until the next civil dawn or dusk.
+- Handle twilight after midnight, days with a single crossing and systems without Shell animations.
+- Limit automatic location requests to once a day, show where the saved location came from and stop background work when automatic switching is off.
+- Test the controller and location service on both x86_64 and Arm64 in CI.
 
 ## 1.0.0 — 2026-10-17
 
